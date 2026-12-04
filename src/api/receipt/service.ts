@@ -1,3 +1,4 @@
+import { type OrderTotalFees, type OrderTotalLine, calculateOrderTotal } from "@/common/utils/orderTotal";
 import { ServiceResponse } from "@/common/models/serviceResponse";
 import { prismaClient } from "@/config/prisma";
 import { logger } from "@/server";
@@ -56,6 +57,7 @@ class ReportService {
 				// Menghitung total item dan total harga untuk order ini
 				let orderTotalItems = 0;
 				let orderTotalPrice = 0;
+				const totalLines: OrderTotalLine[] = [];
 
 				const products =
 					order.OrderDetail?.OrderProducts.map((orderProduct) => {
@@ -63,8 +65,18 @@ class ReportService {
 
 						// Mendapatkan harga berdasarkan jenis pelanggan
 						let productPrice = 0;
-						const customerType = order.DeliveryTargetCustomer?.category || "CUSTOMER";
-						const productPrices = orderProduct.Product.productVariants[0].productPrices[0];
+						// Harga mengikuti kategori pemesan & varian yang dipesan, sama seperti saat order dibuat
+						const customerType =
+							order.OrdererCustomer?.category || order.DeliveryTargetCustomer?.category || "CUSTOMER";
+						const orderedVariant =
+							orderProduct.Product.productVariants.find((v) => v.id === orderProduct.productVariantId) ??
+							orderProduct.Product.productVariants[0];
+						const productPrices = orderedVariant?.productPrices?.[0] ?? {
+							normal: 0,
+							member: 0,
+							reseller: 0,
+							agent: 0,
+						};
 
 						switch (customerType) {
 							case "CUSTOMER":
@@ -85,13 +97,19 @@ class ReportService {
 						}
 
 						orderTotalPrice += productPrice * orderProduct.productQty;
+						totalLines.push({
+							variantId: orderedVariant?.id,
+							unitPrice: productPrice,
+							qty: orderProduct.productQty,
+						});
 
 						return {
 							product_name: orderProduct.Product?.name || "Tidak ada nama",
 							product_qty: orderProduct.productQty,
 							product_price: productPrice,
 							product_total: productPrice * orderProduct.productQty,
-							product_barcode: orderProduct.Product?.productVariants[0].barcode || "Tidak ada barcode",
+							product_barcode: orderedVariant?.barcode || "Tidak ada barcode",
+							variant_id: orderedVariant?.id,
 							product_variants: orderProduct.Product?.productVariants || [],
 							price_type: customerType.toLowerCase(),
 						};
@@ -136,15 +154,17 @@ class ReportService {
 						if ("value" in otherFees.discount && typeof otherFees.discount.value === "number") {
 							discount.value = otherFees.discount.value;
 
-							// Hitung nominal discount berdasarkan tipe
-							if (discount.type === "percentage" || discount.type === "percent") {
-								discount.persen = discount.value;
-								discount.nominal = ((order.OrderDetail?.finalPrice || 0) * discount.value) / 100;
-							} else if (discount.type === "fixed") {
-								discount.nominal = discount.value;
-								const finalPrice = order.OrderDetail?.finalPrice || 0;
-								discount.persen = finalPrice > 0 ? (discount.value / finalPrice) * 100 : 0;
-							}
+							// Nominal diskon order dihitung dari nilai barang setelah diskon produk (rumus yang sama dengan order)
+							const isPercent = discount.type === "percentage" || discount.type === "percent";
+							const breakdown = calculateOrderTotal(totalLines, {
+								productDiscount: Array.isArray(otherFees.productDiscount)
+									? (otherFees.productDiscount as OrderTotalFees["productDiscount"])
+									: undefined,
+								discount: { type: isPercent ? "percent" : "nominal", value: discount.value },
+							});
+							const goods = breakdown.subtotal - breakdown.productDiscount;
+							discount.nominal = breakdown.orderDiscount;
+							discount.persen = isPercent ? discount.value : goods > 0 ? (breakdown.orderDiscount / goods) * 100 : 0;
 						}
 					}
 
@@ -179,7 +199,7 @@ class ReportService {
 
 						// Tambahkan informasi diskon produk ke produk yang sesuai
 						productDiscount = products.map((product) => {
-							const productVariantId = product?.product_variants?.[0]?.id;
+							const productVariantId = product?.variant_id;
 							const matchingDiscount = productDiscounts.find(
 								(discount) => discount.produkVariantId === productVariantId,
 							);

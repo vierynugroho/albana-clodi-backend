@@ -11,6 +11,10 @@ import {
   PaymentStatus,
   type Prisma,
 } from "../../../generated/prisma";
+import {
+  type OrderTotalLine,
+  calculateOrderTotal,
+} from "@/common/utils/orderTotal";
 import type { CreateOrderType, OrderQueryType, UpdateOrderType } from "./model";
 
 interface GetAllOrdersParams {
@@ -905,9 +909,6 @@ class OrderService {
             }
           }
 
-          // Tambahkan ke total price (harga * quantity)
-          totalPrice += Number(productPrice) * Number(orderProduct.productQty);
-
           orderProductDataList.push({
             productId: orderProduct.productId,
             productVariantId: orderProduct.productVariantId,
@@ -916,123 +917,34 @@ class OrderService {
           });
         }
 
-        // 2. Tambahkan other fees jika ada (tidak berubah)
-        if (data.orderDetail.detail.otherFees) {
-          const otherFees = data.orderDetail.detail.otherFees;
-
-          // Tambahkan biaya asuransi
-          if (otherFees.insurance) {
-            totalPrice += Number(otherFees.insurance);
-          }
-
-          // biome-ignore lint/complexity/useOptionalChain: <explanation>
-          if (
-            otherFees.installments &&
-            otherFees.installments.paymentMethodId &&
-            otherFees.installments.amount
-          ) {
-            await tx.installment.create({
-              data: {
-                orderId: createdOrder.id,
-                paymentMethodId: otherFees.installments.paymentMethodId,
-                paymentDate: otherFees.installments.paymentDate
-                  ? new Date(otherFees.installments.paymentDate)
-                  : new Date(),
-                amount: Number(otherFees.installments.amount),
-                isPaid: true,
-              },
-            });
-
-            totalPrice += Number(otherFees.installments.amount);
-          }
-
-          if (
-            otherFees.productDiscount &&
-            otherFees.productDiscount.length > 0
-          ) {
-            for (const discount of otherFees.productDiscount) {
-              const product = data.orderDetail.orderProducts.find(
-                (p) => p.productVariantId === discount.produkVariantId,
-              );
-              if (!product) continue;
-
-              const productPriceDB = await tx.productPrice.findFirst({
-                where: { productVariantId: product.productVariantId },
-              });
-
-              if (!productPriceDB) continue;
-              let discountProductPrice = 0;
-              switch (customerCategory) {
-                case "CUSTOMER":
-                case "DROPSHIPPER":
-                  discountProductPrice = Number(productPriceDB.normal) || 0;
-                  break;
-                case "MEMBER":
-                  discountProductPrice =
-                    Number(productPriceDB.member) ||
-                    Number(productPriceDB.normal) ||
-                    0;
-                  break;
-                case "RESELLER":
-                  discountProductPrice =
-                    Number(productPriceDB.reseller) ||
-                    Number(productPriceDB.normal) ||
-                    0;
-                  break;
-                case "AGENT":
-                  discountProductPrice =
-                    Number(productPriceDB.agent) ||
-                    Number(productPriceDB.normal) ||
-                    0;
-                  break;
-                default:
-                  discountProductPrice = Number(productPriceDB.normal) || 0;
-              }
-
-              // Hitung diskon
-              const productQty = Number(product.productQty);
-              let discountAmount = 0;
-
-              if (discount.discountType === "percent") {
-                discountAmount =
-                  (discountProductPrice *
-                    productQty *
-                    Number(discount.discountAmount)) /
-                  100;
-              } else {
-                discountAmount = Number(discount.discountAmount) * productQty;
-              }
-
-              totalPrice -= discountAmount;
-            }
-          }
-
-          // Tambahkan biaya packaging
-          if (otherFees.packaging) {
-            totalPrice += Number(otherFees.packaging);
-          }
-
-          // Tambahkan biaya berdasarkan berat
-          if (otherFees.weight) {
-            const orderWeight = 1; // Berat order dalam kg
-            totalPrice += orderWeight * Number(otherFees.weight);
-          }
-
-          // Tambahkan biaya pengiriman
-          if (otherFees.shippingCost?.cost) {
-            totalPrice += Number(otherFees.shippingCost.cost);
-          }
-
-          // Proses diskon keseluruhan
-          if (otherFees.discount?.value) {
-            if (otherFees.discount.type === "percent") {
-              totalPrice -=
-                (totalPrice * Number(otherFees.discount.value)) / 100;
-            } else {
-              totalPrice -= Number(otherFees.discount.value);
-            }
-          }
+        // 2. Catat cicilan (uang yang sudah dibayar, tidak menambah total order)
+        const otherFees = data.orderDetail.detail.otherFees;
+        if (
+          otherFees?.installments?.paymentMethodId &&
+          otherFees.installments.amount
+        ) {
+          await tx.installment.create({
+            data: {
+              orderId: createdOrder.id,
+              paymentMethodId: otherFees.installments.paymentMethodId,
+              paymentDate: otherFees.installments.paymentDate
+                ? new Date(otherFees.installments.paymentDate)
+                : new Date(),
+              amount: Number(otherFees.installments.amount),
+              isPaid: true,
+            },
+          });
         }
+
+        // Total order: barang − diskon produk − diskon order + biaya − diskon ongkir
+        totalPrice = calculateOrderTotal(
+          orderProductDataList.map((orderProduct) => ({
+            variantId: orderProduct.productVariantId,
+            unitPrice: orderProduct.productPrice,
+            qty: orderProduct.productQty,
+          })),
+          otherFees,
+        ).total;
 
         // 3. Buat order detail
         const createdOrderDetail = await tx.orderDetail.create({
@@ -1164,6 +1076,8 @@ class OrderService {
   ) => {
     try {
       let totalPrice = 0;
+      // Total hanya dihitung ulang bila daftar produk dikirim; selain itu total lama dipertahankan.
+      let totalComputed = false;
 
       const existingOrder = await prismaClient().order.findUnique({
         where: { id },
@@ -1271,10 +1185,14 @@ class OrderService {
         data.orderDetail.orderProducts.length > 0
       ) {
         // Ambil data customer untuk menentukan kategori harga
-        const customer = await prismaClient().customer.findUnique({
-          where: { id: data.order?.ordererCustomerId },
-          select: { category: true },
-        });
+        const ordererCustomerId =
+          data.order?.ordererCustomerId ?? existingOrder.ordererCustomerId;
+        const customer = ordererCustomerId
+          ? await prismaClient().customer.findUnique({
+              where: { id: ordererCustomerId },
+              select: { category: true },
+            })
+          : null;
 
         const customerCategory = customer?.category;
 
@@ -1298,6 +1216,7 @@ class OrderService {
         });
 
         // Hitung total harga berdasarkan produk dan kuantitas
+        const totalLines: OrderTotalLine[] = [];
         for (const orderProduct of data.orderDetail.orderProducts) {
           if (!orderProduct.productId) continue;
 
@@ -1368,185 +1287,51 @@ class OrderService {
             const finalQty =
               Number(productQty) || Number(existingProductQty) || 1;
 
-            // Tambahkan ke total price (harga * quantity)
-            totalPrice += Number(productPrice) * Number(finalQty);
+            totalLines.push({
+              variantId: variant.id,
+              unitPrice: Number(productPrice),
+              qty: Number(finalQty),
+            });
           }
         }
 
-        // Tambahkan biaya lain jika ada
-        if (data.orderDetail.detail?.otherFees) {
-          const otherFees = data.orderDetail.detail.otherFees as {
-            packaging?: number;
-            insurance?: number;
-            discount?: {
-              value: number;
-              type: "percent" | "nominal";
-            };
-            productDiscount?: Array<{
-              produkVariantId: string;
-              discountAmount: number;
-              discountType: "percent" | "nominal";
-            }>;
-            installments?: {
-              paymentMethodId: string;
-              paymentDate?: Date;
-              amount: number;
-            };
-            ongkir1kg?: number;
-            weight?: number;
-            shippingCost?: {
-              shippingService: string;
-              type: string;
-              cost: number;
-            };
+        const otherFees = data.orderDetail.detail?.otherFees;
+
+        // Catat cicilan (uang yang sudah dibayar, tidak menambah total order)
+        if (
+          otherFees?.installments?.paymentMethodId &&
+          otherFees.installments.amount
+        ) {
+          const existingInstallment =
+            await prismaClient().installment.findFirst({
+              where: {
+                orderId: id,
+                paymentMethodId: otherFees.installments.paymentMethodId,
+              },
+            });
+          const installmentData = {
+            paymentMethodId: otherFees.installments.paymentMethodId,
+            paymentDate: otherFees.installments.paymentDate
+              ? new Date(otherFees.installments.paymentDate)
+              : new Date(),
+            amount: Number(otherFees.installments.amount),
+            isPaid: true,
           };
-
-          // Proses biaya tambahan
-          if (otherFees.packaging) {
-            totalPrice += Number(otherFees.packaging) || 0;
-          }
-
-          if (otherFees.installments) {
-            if (
-              otherFees.installments.paymentMethodId &&
-              otherFees.installments.amount
-            ) {
-              // Cek apakah installment sudah ada untuk order ini
-              const existingInstallment =
-                await prismaClient().installment.findFirst({
-                  where: {
-                    orderId: id,
-                    paymentMethodId: otherFees.installments.paymentMethodId,
-                  },
-                });
-
-              if (existingInstallment) {
-                // Update installment yang sudah ada
-                await prismaClient().installment.update({
-                  where: { id: existingInstallment.id },
-                  data: {
-                    paymentMethodId: otherFees.installments.paymentMethodId,
-                    paymentDate: otherFees.installments.paymentDate
-                      ? new Date(otherFees.installments.paymentDate)
-                      : new Date(),
-                    amount: Number(otherFees.installments.amount),
-                    isPaid: true,
-                  },
-                });
-              } else {
-                // Buat installment baru
-                await prismaClient().installment.create({
-                  data: {
-                    orderId: id,
-                    paymentMethodId: otherFees.installments.paymentMethodId,
-                    paymentDate: otherFees.installments.paymentDate
-                      ? new Date(otherFees.installments.paymentDate)
-                      : new Date(),
-                    amount: Number(otherFees.installments.amount),
-                    isPaid: true,
-                  },
-                });
-              }
-            }
-          }
-
-          if (otherFees.insurance) {
-            totalPrice += Number(otherFees.insurance) || 0;
-          }
-
-          if (otherFees.weight) {
-            const orderWeight = 1; // Order weight in kg
-            const pricePerKg = Number(otherFees.weight) || 0;
-            totalPrice += orderWeight * pricePerKg;
-          }
-
-          if (otherFees.shippingCost?.cost) {
-            totalPrice += Number(otherFees.shippingCost.cost) || 0;
-          }
-
-          if (otherFees.discount) {
-            if (
-              otherFees.discount.type === "percent" &&
-              otherFees.discount.value
-            ) {
-              const discountAmount =
-                (totalPrice * Number(otherFees.discount.value)) / 100;
-              totalPrice -= discountAmount;
-            } else if (
-              otherFees.discount.type === "nominal" &&
-              otherFees.discount.value
-            ) {
-              totalPrice -= Number(otherFees.discount.value);
-            }
-          }
-
-          // Proses diskon produk
-          if (
-            otherFees.productDiscount &&
-            otherFees.productDiscount.length > 0
-          ) {
-            for (const discount of otherFees.productDiscount) {
-              const product = data.orderDetail.orderProducts.find(
-                (p) => p.productVariantId === discount.produkVariantId,
-              );
-
-              if (product) {
-                const productPriceDB =
-                  await prismaClient().productPrice.findFirst({
-                    where: { productVariantId: product.productVariantId },
-                  });
-
-                let discountProductPrice = 0;
-
-                if (productPriceDB) {
-                  switch (customerCategory) {
-                    case "CUSTOMER":
-                    case "DROPSHIPPER":
-                      discountProductPrice = Number(productPriceDB.normal) || 0;
-                      break;
-                    case "RESELLER":
-                      discountProductPrice =
-                        Number(productPriceDB.reseller) ||
-                        Number(productPriceDB.normal) ||
-                        0;
-                      break;
-                    case "MEMBER":
-                      discountProductPrice =
-                        Number(productPriceDB.member) ||
-                        Number(productPriceDB.normal) ||
-                        0;
-                      break;
-                    case "AGENT":
-                      discountProductPrice =
-                        Number(productPriceDB.agent) ||
-                        Number(productPriceDB.normal) ||
-                        0;
-                      break;
-                    default:
-                      discountProductPrice = Number(productPriceDB.normal) || 0;
-                  }
-                }
-
-                // Hitung jumlah diskon berdasarkan tipe
-                let discountAmount = 0;
-                if (discount.discountType === "percent") {
-                  discountAmount =
-                    (Number(discountProductPrice) *
-                      (Number(product.productQty) || 0) *
-                      Number(discount.discountAmount)) /
-                    100;
-                } else if (discount.discountType === "nominal") {
-                  discountAmount =
-                    Number(discount.discountAmount) *
-                    (Number(product.productQty) || 0);
-                }
-
-                // Kurangi total harga dengan diskon
-                totalPrice -= Number(discountAmount);
-              }
-            }
+          if (existingInstallment) {
+            await prismaClient().installment.update({
+              where: { id: existingInstallment.id },
+              data: installmentData,
+            });
+          } else {
+            await prismaClient().installment.create({
+              data: { orderId: id, ...installmentData },
+            });
           }
         }
+
+        // Total order: barang − diskon produk − diskon order + biaya − diskon ongkir
+        totalPrice = calculateOrderTotal(totalLines, otherFees).total;
+        totalComputed = true;
       }
 
       // Memisahkan transaksi menjadi beberapa bagian untuk mengurangi waktu eksekusi
@@ -1574,10 +1359,12 @@ class OrderService {
           otherFees: data.orderDetail.detail?.otherFees
             ? data.orderDetail.detail.otherFees
             : undefined,
-          originalFinalPrice: Number(totalPrice),
+          originalFinalPrice: totalComputed ? Number(totalPrice) : undefined,
           finalPrice: data.orderDetail.detail?.originalFinalPrice
             ? Number(data.orderDetail.detail.originalFinalPrice)
-            : Number(totalPrice),
+            : totalComputed
+              ? Number(totalPrice)
+              : undefined,
           paymentStatus: data.orderDetail.paymentMethod?.status
             ? (data.orderDetail.paymentMethod.status.toUpperCase() as PaymentStatus)
             : undefined,
