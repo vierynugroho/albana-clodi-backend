@@ -378,12 +378,14 @@ class ProductService {
       );
     }
 
-    const foundCategory = await prismaClient().category.findFirst({
-      where: {
-        id: req.product.categoryId,
-      },
-    });
-    if (!foundCategory) {
+    const foundCategory = req.product.categoryId
+      ? await prismaClient().category.findFirst({
+          where: {
+            id: req.product.categoryId,
+          },
+        })
+      : null;
+    if (req.product.categoryId && !foundCategory) {
       return ServiceResponse.failure(
         "Category is not found",
         null,

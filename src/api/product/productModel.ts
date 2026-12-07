@@ -24,8 +24,8 @@ export type Product = z.infer<typeof ProductSchema>;
 export const ProductSchema = z.object({
 	id: z.string().optional(),
 	name: z.string(),
-	description: z.string(),
-	type: z.nativeEnum(ProductTypeEnum),
+	description: z.string().nullish(),
+	type: z.nativeEnum(ProductTypeEnum).nullish(),
 	isPublish: z.coerce.boolean(),
 	weight: z.coerce.number(),
 	createdAt: z.date().optional(),
